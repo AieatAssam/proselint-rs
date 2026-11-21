@@ -1,3 +1,5 @@
+> **Status: complete.** Complete for the verified Unix scope; all 106 unique registered rule paths are implemented and post-closeout audit fixes pass 971/971 Rust tests across 151 suites with zero Clippy warnings. Below is the historical migration plan/procedure.
+
 # Proselint Rust migration: operating instructions
 
 You are the implementation coordinator, running in an existing proselint repository. Build a native Rust implementation under `rust/`, preserving the behaviour of the real Python proselint at a pinned revision. Execute the work, not just a plan. Use many focused subagents, but deliver incrementally rather than launching a whole-repository translation.

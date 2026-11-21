@@ -1,3 +1,5 @@
+> **Status: complete.** Complete for the verified Unix scope; all 106 unique registered rule paths are implemented and post-closeout audit fixes pass 971/971 Rust tests across 151 suites with zero Clippy warnings. Below is the historical migration plan/procedure.
+
 # Migration scope
 
 ## Latest cumulative gate

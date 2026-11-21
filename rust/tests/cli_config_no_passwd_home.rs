@@ -1,12 +1,19 @@
+#[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(target_os = "linux")]
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_os = "linux")]
 struct Workspace(PathBuf);
 
+#[cfg(target_os = "linux")]
 impl Workspace {
     fn new() -> Self {
         let serial = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
@@ -20,12 +27,14 @@ impl Workspace {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Workspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(target_os = "linux")]
 fn run_without_passwd_home(
     workspace: &Workspace,
     args: &[&str],

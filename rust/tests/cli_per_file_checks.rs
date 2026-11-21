@@ -64,13 +64,15 @@ fn matching_per_file_glob_disables_globally_enabled_annotation() {
 #[test]
 fn absolute_per_file_glob_matches_a_relative_cli_path() {
     let workspace = Workspace::new();
-    let pattern = workspace.0.join("*.txt");
+    let pattern = workspace.0.canonicalize().unwrap().join("*.txt");
     fs::write(
         workspace.0.join("selected config.json"),
-        format!(
-            r#"{{"max_errors":1000,"checks":{{"annotations":{{"misc":true}}}},"per_file_checks":{{"{}":{{"annotations":{{"misc":false}}}}}}}}"#,
-            pattern.display()
-        ),
+        serde_json::json!({
+            "max_errors": 1000,
+            "checks": {"annotations": {"misc": true}},
+            "per_file_checks": {pattern.to_str().unwrap(): {"annotations": {"misc": false}}}
+        })
+        .to_string(),
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_proselint-rs"))

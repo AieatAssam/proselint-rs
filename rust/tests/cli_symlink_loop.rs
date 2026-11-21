@@ -15,6 +15,7 @@ fn directory_symlink_loop_error_omits_dot_path_component() {
         std::process::id()
     ));
     std::fs::create_dir(&workspace).expect("create workspace");
+    let workspace = workspace.canonicalize().expect("canonicalize workspace");
     std::fs::write(
         workspace.join("config.json"),
         r#"{"checks":{"annotations":{"misc":true}}}"#,

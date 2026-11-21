@@ -16,7 +16,17 @@ fn json_file_uri_preserves_non_utf8_path_bytes() {
     ));
     fs::create_dir(&workspace).expect("create test workspace");
     let source = PathBuf::from(OsStr::from_bytes(b"bad\xff.txt"));
-    fs::write(workspace.join(&source), b"ordinary prose").expect("write non-UTF-8 path");
+    if let Err(err) = fs::write(workspace.join(&source), b"ordinary prose") {
+        // APFS rejects non-UTF-8 filenames with EILSEQ (92); nothing else can be tested here.
+        if cfg!(target_os = "macos") && err.raw_os_error() == Some(92) {
+            eprintln!(
+                "skipping json_file_uri_preserves_non_utf8_path_bytes: macOS APFS rejects non-UTF-8 filenames (EILSEQ)"
+            );
+            fs::remove_dir_all(workspace).expect("remove test workspace");
+            return;
+        }
+        panic!("write non-UTF-8 path: {err}");
+    }
     fs::write(
         workspace.join("empty.json"),
         br#"{"max_errors":1000,"checks":{}}"#,

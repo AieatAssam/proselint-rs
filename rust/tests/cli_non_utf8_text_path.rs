@@ -25,13 +25,22 @@ mod unix {
                 br#"{"max_errors":1000,"checks":{"annotations":{"misc":true}}}"#,
             )
             .expect("write config");
-            let name = OsString::from_vec(b"bad\xff.txt".to_vec());
-            std::fs::write(path.join(name), b"TODO").expect("write source");
             Self(path.canonicalize().expect("canonicalize workspace"))
         }
 
-        fn run(&self, format: &str) -> std::process::Output {
-            self.run_path(format, OsString::from_vec(b"bad\xff.txt".to_vec()))
+        fn run_with_non_utf8_filename(&self, format: &str) -> Option<std::process::Output> {
+            let name = OsString::from_vec(b"bad\xff.txt".to_vec());
+            if let Err(err) = std::fs::write(self.0.join(&name), b"TODO") {
+                // APFS rejects non-UTF-8 filenames with EILSEQ.
+                if cfg!(target_os = "macos") && err.raw_os_error() == Some(92) {
+                    eprintln!(
+                        "skipping {format} output assertion: filesystem rejects non-UTF-8 filenames"
+                    );
+                    return None;
+                }
+                panic!("write source: {err}");
+            }
+            Some(self.run_path(format, name))
         }
 
         fn run_path(&self, format: &str, path: OsString) -> std::process::Output {
@@ -64,7 +73,9 @@ mod unix {
     #[test]
     fn full_output_preserves_non_utf8_filename_bytes() {
         let workspace = Workspace::new();
-        let output = workspace.run("full");
+        let Some(output) = workspace.run_with_non_utf8_filename("full") else {
+            return;
+        };
         let mut expected = workspace.0.as_os_str().as_encoded_bytes().to_vec();
         expected
             .extend_from_slice(b"/bad\xff.txt:1:1: annotations.misc: Annotation left in text.\n");
@@ -76,7 +87,9 @@ mod unix {
     #[test]
     fn compact_output_preserves_non_utf8_filename_bytes() {
         let workspace = Workspace::new();
-        let output = workspace.run("compact");
+        let Some(output) = workspace.run_with_non_utf8_filename("compact") else {
+            return;
+        };
         assert_eq!(output.status.code(), Some(1), "stderr: {:?}", output.stderr);
         assert_eq!(
             output.stdout,

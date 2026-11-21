@@ -15,6 +15,11 @@ pub fn diagnostics(text: &str) -> Vec<Value> {
     let padded = format!("\n{text}\n");
     let chars: Vec<char> = padded.chars().collect();
     let quotes = paired_quote_bounds(&chars);
+    let bounds: Vec<usize> = chars
+        .iter()
+        .enumerate()
+        .filter_map(|(index, ch)| matches!(ch, '\r' | '\n').then_some(index))
+        .collect();
     RAW.find_iter(&padded)
         .filter_map(|matched| {
             let start = padded[..matched.start()].chars().count();
@@ -22,12 +27,6 @@ pub fn diagnostics(text: &str) -> Vec<Value> {
                 return None;
             }
             let end = start + matched.as_str().chars().count();
-            let mut bounds = Vec::new();
-            for (index, ch) in chars.iter().enumerate() {
-                if matches!(ch, '\r' | '\n') {
-                    bounds.push(index);
-                }
-            }
             let line = bounds.partition_point(|bound| *bound < start);
             let column = start - bounds[line - 1];
             Some(json!({

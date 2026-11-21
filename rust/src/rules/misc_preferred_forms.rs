@@ -153,6 +153,17 @@ static PATTERN_SET: LazyLock<RegexSet> = LazyLock::new(|| {
         .build()
         .unwrap()
 });
+static FORM_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    FORMS
+        .iter()
+        .map(|(term, _)| {
+            RegexBuilder::new(&regex::escape(term))
+                .case_insensitive(true)
+                .build()
+                .unwrap()
+        })
+        .collect()
+});
 static MEANTIME: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(r"\bMeantime,\B")
         .case_insensitive(false)
@@ -167,6 +178,19 @@ static MEANTIME_CLAUSE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub fn diagnostics(text: &str) -> Vec<Value> {
+    let mut found = collect_diagnostics(text);
+    found.sort_by_key(|(start, _)| *start);
+    found.into_iter().map(|(_, value)| value).collect()
+}
+
+pub fn diagnostics_in_matcher_order(text: &str) -> Vec<Value> {
+    collect_diagnostics(text)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
+}
+
+fn collect_diagnostics(text: &str) -> Vec<(usize, Value)> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -196,11 +220,7 @@ pub fn diagnostics(text: &str) -> Vec<Value> {
         }
     } else {
         for index in PATTERN_SET.matches(&padded).iter() {
-            let pattern = RegexBuilder::new(&regex::escape(FORMS[index].0))
-                .case_insensitive(true)
-                .build()
-                .unwrap();
-            for matched in pattern.find_iter(&padded) {
+            for matched in FORM_PATTERNS[index].find_iter(&padded) {
                 let before = padded
                     .as_bytes()
                     .get(matched.start().wrapping_sub(1))
@@ -274,8 +294,7 @@ pub fn diagnostics(text: &str) -> Vec<Value> {
         );
     }
 
-    found.sort_by_key(|(start, order, _)| (*start, *order));
-    found.into_iter().map(|(_, _, value)| value).collect()
+    found
 }
 
 fn is_strict_word(byte: u8) -> bool {
@@ -287,7 +306,7 @@ fn has_non_ascii_alphabetic(ch: char) -> bool {
 }
 
 fn push(
-    found: &mut Vec<(usize, usize, Value)>,
+    found: &mut Vec<(usize, Value)>,
     start: usize,
     end: usize,
     (line, column): (usize, usize),
@@ -295,7 +314,6 @@ fn push(
 ) {
     found.push((
         start,
-        found.len(),
         json!({
             "check_path": "misc.preferred_forms",
             "message": format!("'{}' is the preferred form.", replacement.unwrap_or("None")),

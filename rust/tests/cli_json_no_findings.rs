@@ -158,7 +158,7 @@ fn missing_source_is_a_per_file_json_error_with_success_exit() {
     let result = value["result"].as_object().expect("result object");
     let (_, source_result) = result.iter().next().expect("one missing source entry");
     assert_eq!(source_result["error"]["code"], -31998);
-    let expected_path = workspace.path().join("absent.txt");
+    let expected_path = workspace.path().canonicalize().unwrap().join("absent.txt");
     assert_eq!(
         source_result["error"]["message"],
         format!(
@@ -187,7 +187,11 @@ fn missing_parent_source_uses_absolute_path_in_per_file_json_error() {
         .next()
         .unwrap();
     assert_eq!(source_result["error"]["code"], -31998);
-    let expected_path = workspace.path().join("absent-dir/absent.txt");
+    let expected_path = workspace
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("absent-dir/absent.txt");
     assert_eq!(
         source_result["error"]["message"],
         format!(

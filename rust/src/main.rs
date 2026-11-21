@@ -21,12 +21,12 @@ use proselint_rs::{
     lexical_illusions_diagnostics, lie_detector_diagnostics, malapropisms_diagnostics,
     many_a_diagnostics_in_matcher_order, mental_telepathy_diagnostics,
     metadiscourse_diagnostics_in_matcher_order, midnight_noon_diagnostics,
-    misc_illogic_diagnostics, misc_preferred_forms_diagnostics, misc_tense_present_diagnostics,
-    misc_waxed_diagnostics, misplaced_diagnostics, mixed_metaphors_bottleneck_diagnostics,
-    mixed_metaphors_misc_diagnostics, mondegreens_diagnostics, narcissism_diagnostics,
-    needless_variants_diagnostics, nonwords_diagnostics, nordquist_diagnostics,
-    normalize_file_newlines, not_guilty_diagnostics, oxymorons_diagnostics,
-    p_equals_zero_diagnostics, phrasal_adjectives_examples_diagnostics,
+    misc_illogic_diagnostics, misc_preferred_forms_diagnostics_in_matcher_order,
+    misc_tense_present_diagnostics, misc_waxed_diagnostics, misplaced_diagnostics,
+    mixed_metaphors_bottleneck_diagnostics, mixed_metaphors_misc_diagnostics,
+    mondegreens_diagnostics, narcissism_diagnostics, needless_variants_diagnostics,
+    nonwords_diagnostics, nordquist_diagnostics, normalize_file_newlines, not_guilty_diagnostics,
+    oxymorons_diagnostics, p_equals_zero_diagnostics, phrasal_adjectives_examples_diagnostics,
     phrasal_adjectives_ly_diagnostics, pretension_diagnostics, professions_diagnostics,
     redundancy_misc_after_the_deadline_diagnostics, redundancy_misc_garner_diagnostics,
     redundancy_ras_syndrome_diagnostics, restricted_elementary_diagnostics,
@@ -57,6 +57,26 @@ use std::sync::OnceLock;
 
 mod default_config;
 mod unicode_printability;
+
+/// Write to stdout; a closed pipe (e.g. `| head`) ends the process quietly instead of panicking.
+fn write_stdout(bytes: &[u8]) {
+    let mut stdout = io::stdout().lock();
+    if let Err(error) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        if error.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("Could not write output: {error}");
+        std::process::exit(4);
+    }
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => { write_stdout(format!($($arg)*).as_bytes()) };
+}
+
+macro_rules! outln {
+    ($($arg:tt)*) => { write_stdout(format!("{}\n", format_args!($($arg)*)).as_bytes()) };
+}
 
 const CHECK_HELP: &str = r#"usage: proselint [options] <command> check [-h] [--config CONFIG]
                                            [--output-format {full,json,compact}]
@@ -997,7 +1017,7 @@ fn non_object_config_root_error(
 ) -> Result<ExitCode, String> {
     let message = format!("'{type_name}' object has no attribute 'get'");
     if matches!(output_format, OutputFormat::Json) {
-        print!(
+        out!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "error": {
@@ -1382,6 +1402,83 @@ fn config_directory_error(path: &std::path::Path) -> Option<String> {
     ))
 }
 
+type LoadedConfig = (StackSafeValue, Option<ProjectedConfig>);
+
+/// Decode and parse a config file the way Python's `json.loads(path.read_text())` does.
+/// `Err` carries the finished result: an error envelope already written (JSON) or the
+/// unrecoverable-error message.
+fn load_config_bytes(
+    config: &std::path::Path,
+    config_bytes: Vec<u8>,
+    output_format: OutputFormat,
+) -> Result<LoadedConfig, Result<ExitCode, String>> {
+    let json_error = |data: &str, message: &str| {
+        if matches!(output_format, OutputFormat::Json) {
+            outln!(
+                "{}",
+                serde_json::json!({"error":{"code":-31999,"data":data,"message":message}})
+            );
+            Ok(ExitCode::from(4))
+        } else {
+            Err(format!(
+                "Unrecoverable error encountered while running proselint: {message}"
+            ))
+        }
+    };
+    let config_text = match String::from_utf8(config_bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let message = python_utf8_decode_error_message(error.as_bytes(), error.utf8_error());
+            return Err(json_error("UnicodeDecodeError", &message));
+        }
+    };
+    let normalized_config_text = config_text.replace("\r\n", "\n").replace('\r', "\n");
+    let scan_result = if config_text.starts_with('\u{feff}') {
+        Err(JsonScanError::Syntax(JsonSyntaxError {
+            reason: "Unexpected UTF-8 BOM (decode using utf-8-sig)",
+            offset: 0,
+        }))
+    } else {
+        JsonScanner::new(&normalized_config_text).scan()
+    };
+    let syntax_error = match scan_result {
+        Ok(error) => error,
+        Err(JsonScanError::Syntax(error)) => Some(error),
+        Err(JsonScanError::Recursion(kind)) => {
+            return Err(json_error("RecursionError", &recursion_error_message(kind)));
+        }
+    };
+    if let Some(error) = syntax_error {
+        let message = python_json_error_message(&normalized_config_text, error);
+        return Err(json_error("JSONDecodeError", &message));
+    }
+    if let Some(type_name) = python_json_root_type(&normalized_config_text) {
+        return Err(non_object_config_root_error(type_name, output_format));
+    }
+    let projected_config = project_config_fields(&config_text);
+    let parse_source = projected_config
+        .as_ref()
+        .map_or(config_text.as_str(), |config| config.json.as_str());
+    let parse_result = (|| {
+        let mut deserializer = serde_json::Deserializer::from_str(parse_source);
+        deserializer.disable_recursion_limit();
+        let value = Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer))?;
+        deserializer.end()?;
+        Ok::<_, serde_json::Error>(StackSafeValue(value))
+    })();
+    match parse_result {
+        Ok(value) if value.is_object() => Ok((value, projected_config)),
+        Ok(_) => Err(Err(format!(
+            "Configuration file '{}' must contain a JSON object",
+            config.display()
+        ))),
+        Err(error) => Err(Err(format!(
+            "Configuration file '{}' was rejected by serde_json even though the Python JSON scanner found no syntax error: {error}",
+            config.display()
+        ))),
+    }
+}
+
 fn dump_config(
     config: Option<PathBuf>,
     default: bool,
@@ -1410,7 +1507,7 @@ fn dump_config(
         Some(path) => {
             if let Some(message) = config_directory_error(&path) {
                 if matches!(output_format, OutputFormat::Json) {
-                    print!(
+                    out!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
                             "error": {
@@ -1427,13 +1524,13 @@ fn dump_config(
                     "Unrecoverable error encountered while running proselint: {message}"
                 ));
             }
-            let source = match fs::read_to_string(&path) {
+            let source = match fs::read(&path) {
                 Ok(source) => source,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let message =
                         format!("Configuration file '{}' could not be read.", path.display());
                     if matches!(output_format, OutputFormat::Json) {
-                        print!(
+                        out!(
                             "{}",
                             serde_json::to_string_pretty(&serde_json::json!({
                                 "error": {"code": -31998, "message": message}
@@ -1453,40 +1550,10 @@ fn dump_config(
                     ));
                 }
             };
-            let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
-            let scan_result = if source.starts_with('\u{feff}') {
-                Err(JsonScanError::Syntax(JsonSyntaxError {
-                    reason: "Unexpected UTF-8 BOM (decode using utf-8-sig)",
-                    offset: 0,
-                }))
-            } else {
-                JsonScanner::new(&normalized).scan()
+            let (loaded, projected_config) = match load_config_bytes(&path, source, output_format) {
+                Ok(loaded) => loaded,
+                Err(exit) => return exit,
             };
-            match scan_result {
-                Ok(Some(error)) | Err(JsonScanError::Syntax(error)) => {
-                    return Err(format!(
-                        "Unrecoverable error encountered while running proselint: {}",
-                        python_json_error_message(&normalized, error)
-                    ));
-                }
-                Err(JsonScanError::Recursion(kind)) => {
-                    return Err(format!(
-                        "Unrecoverable error encountered while running proselint: {}",
-                        recursion_error_message(kind)
-                    ));
-                }
-                Ok(None) => {}
-            }
-            if let Some(type_name) = python_json_root_type(&normalized) {
-                return non_object_config_root_error(type_name, output_format);
-            }
-            let loaded = serde_json::from_str::<Value>(&source).map_err(|error| {
-                format!(
-                    "Configuration file '{}' is not valid JSON: {error}",
-                    path.display()
-                )
-            })?;
-            let projected_config = project_config_fields(&normalized);
             checks_error_type = projected_config
                 .as_ref()
                 .and_then(|config| config.checks_error_type);
@@ -1500,7 +1567,7 @@ fn dump_config(
     if let Some(type_name) = checks_error_type.or(per_file_checks_error_type) {
         let message = format!("'{type_name}' object has no attribute 'items'");
         if matches!(output_format, OutputFormat::Json) {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({"error":{"code":-31999,"data":"AttributeError","message":message}})
             );
@@ -1512,14 +1579,14 @@ fn dump_config(
     }
 
     if version {
-        println!("Proselint 0.16.0");
+        outln!("Proselint 0.16.0");
         return Ok(ExitCode::SUCCESS);
     }
 
     if default || loaded.is_none() {
-        print!("{}", default_config::DEFAULT_CONFIG_JSON);
+        out!("{}", default_config::DEFAULT_CONFIG_JSON);
     } else if let Some(value) = loaded {
-        print!("{}", python_json_dump(&normalized_config(&value)?)?);
+        out!("{}", python_json_dump(&normalized_config(&value)?)?);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2066,7 +2133,7 @@ fn run() -> Result<ExitCode, String> {
     }
     reset_root_options_before_subcommand(&mut args);
     if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") {
-        print!("{}", top_level_help());
+        out!("{}", top_level_help());
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(exit_code) = missing_option_value_before_option(&args) {
@@ -2079,7 +2146,7 @@ fn run() -> Result<ExitCode, String> {
         return Ok(exit_code);
     }
     if args.len() == 4 && args[1] == "--config" && args[2] == "check" && args[3] == "--help" {
-        print!("{}", top_level_help());
+        out!("{}", top_level_help());
         return Ok(ExitCode::SUCCESS);
     }
     if args.len() == 3
@@ -2087,7 +2154,7 @@ fn run() -> Result<ExitCode, String> {
         && let Some(name) = args[1].to_str()
         && matches!(name, "check" | "version" | "dump-config")
     {
-        print!("{}", command_help(name).expect("known command has help"));
+        out!("{}", command_help(name).expect("known command has help"));
         return Ok(ExitCode::SUCCESS);
     }
     let parsed = Cli::parse_from(args);
@@ -2123,7 +2190,7 @@ fn run() -> Result<ExitCode, String> {
 
     if let Some(message) = config_directory_error(&config) {
         if matches!(output_format, OutputFormat::Json) {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({"error":{"code":-31999,"data":"OSError","message":message}})
             );
@@ -2134,10 +2201,10 @@ fn run() -> Result<ExitCode, String> {
         ));
     }
 
-    let config_text = if config_is_default {
-        default_config::DEFAULT_CONFIG_JSON.to_owned()
+    let config_bytes = if config_is_default {
+        default_config::DEFAULT_CONFIG_JSON.as_bytes().to_vec()
     } else {
-        let config_bytes = match fs::read(&config) {
+        match fs::read(&config) {
             Ok(bytes) => bytes,
             Err(error) => {
                 let message = format!(
@@ -2146,7 +2213,7 @@ fn run() -> Result<ExitCode, String> {
                 );
                 if error.kind() == io::ErrorKind::NotFound {
                     if matches!(output_format, OutputFormat::Json) {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"error":{"code":-31998,"message":message}})
                         );
@@ -2160,7 +2227,7 @@ fn run() -> Result<ExitCode, String> {
                     let permission_message =
                         format!("[Errno 13] Permission denied: '{}'", config.display());
                     if matches!(output_format, OutputFormat::Json) {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"error":{"code":-31998,"message":permission_message}})
                         );
@@ -2172,104 +2239,15 @@ fn run() -> Result<ExitCode, String> {
                 }
                 return Err(format!("{message}: {error}"));
             }
+        }
+    };
+    let (config_value, projected_config) =
+        match load_config_bytes(&config, config_bytes, output_format) {
+            Ok(loaded) => loaded,
+            Err(exit) => return exit,
         };
-        match String::from_utf8(config_bytes) {
-            Ok(text) => text,
-            Err(error) if matches!(output_format, OutputFormat::Json) => {
-                let message =
-                    python_utf8_decode_error_message(error.as_bytes(), error.utf8_error());
-                println!(
-                    "{}",
-                    serde_json::json!({"error":{"code":-31999,"message":message,"data":"UnicodeDecodeError"}})
-                );
-                return Ok(ExitCode::from(4));
-            }
-            Err(_) => {
-                return Err(format!(
-                    "Configuration file '{}' could not be read.: stream did not contain valid UTF-8",
-                    config.display()
-                ));
-            }
-        }
-    };
-    let normalized_config_text = config_text.replace("\r\n", "\n").replace('\r', "\n");
-    let scan_result = if config_text.starts_with('\u{feff}') {
-        Err(JsonScanError::Syntax(JsonSyntaxError {
-            reason: "Unexpected UTF-8 BOM (decode using utf-8-sig)",
-            offset: 0,
-        }))
-    } else {
-        JsonScanner::new(&normalized_config_text).scan()
-    };
-    let syntax_error = match scan_result {
-        Ok(error) => error,
-        Err(JsonScanError::Syntax(error)) => Some(error),
-        Err(JsonScanError::Recursion(kind)) => {
-            let message = recursion_error_message(kind);
-            if matches!(output_format, OutputFormat::Json) {
-                println!(
-                    "{}",
-                    serde_json::json!({"error":{"code":-31999,"message":message,"data":"RecursionError"}})
-                );
-                return Ok(ExitCode::from(4));
-            }
-            return Err(format!(
-                "Configuration file '{}' is not valid JSON: {message}",
-                config.display()
-            ));
-        }
-    };
-    if syntax_error.is_none()
-        && let Some(type_name) = python_json_root_type(&normalized_config_text)
-    {
-        return non_object_config_root_error(type_name, output_format);
-    }
-    let projected_config = if syntax_error.is_none() {
-        project_config_fields(&config_text)
-    } else {
-        None
-    };
-    let parse_source = projected_config
-        .as_ref()
-        .map_or(config_text.as_str(), |config| config.json.as_str());
-    let parse_result = (|| {
-        let mut deserializer = serde_json::Deserializer::from_str(parse_source);
-        deserializer.disable_recursion_limit();
-        let value = Value::deserialize(serde_stacker::Deserializer::new(&mut deserializer));
-        let value = value?;
-        deserializer.end()?;
-        Ok::<_, serde_json::Error>(StackSafeValue(value))
-    })();
-    let config_value = match parse_result {
-        Ok(value) => value,
-        Err(error) => {
-            if matches!(output_format, OutputFormat::Json) {
-                let Some(syntax_error) = syntax_error else {
-                    return Err(format!(
-                        "Configuration file '{}' was rejected by serde_json even though the Python JSON scanner found no syntax error: {error}",
-                        config.display()
-                    ));
-                };
-                println!(
-                    "{}",
-                    serde_json::json!({"error":{"code":-31999,"message":python_json_error_message(&normalized_config_text, syntax_error),"data":"JSONDecodeError"}})
-                );
-                return Ok(ExitCode::from(4));
-            }
-            return Err(format!(
-                "Configuration file '{}' is not valid JSON: {error}",
-                config.display()
-            ));
-        }
-    };
-    if !config_value.is_object() {
-        return Err(format!(
-            "Configuration file '{}' must contain a JSON object",
-            config.display()
-        ));
-    }
     if no_command {
-        print!("{}", top_level_help());
+        out!("{}", top_level_help());
         return Ok(ExitCode::from(2));
     }
     if projected_config
@@ -2282,7 +2260,7 @@ fn run() -> Result<ExitCode, String> {
             .unwrap_or("object");
         let message = format!("'{type_name}' object has no attribute 'items'");
         if matches!(output_format, OutputFormat::Json) {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({"error":{"code":-31999,"data":"AttributeError","message":message}})
             );
@@ -2298,7 +2276,7 @@ fn run() -> Result<ExitCode, String> {
     {
         let message = format!("'{type_name}' object has no attribute 'items'");
         if matches!(output_format, OutputFormat::Json) {
-            println!(
+            outln!(
                 "{}",
                 serde_json::json!({"error":{"code":-31999,"data":"AttributeError","message":message}})
             );
@@ -2315,9 +2293,9 @@ fn run() -> Result<ExitCode, String> {
             } else {
                 "0.16.0"
             };
-            println!("{}", serde_json::json!({"version": version}));
+            outln!("{}", serde_json::json!({"version": version}));
         } else {
-            println!(
+            outln!(
                 "{}",
                 if product_version {
                     PRODUCT_VERSION
@@ -2351,11 +2329,7 @@ fn run() -> Result<ExitCode, String> {
         }
     };
 
-    let global_selected = if config_is_default {
-        Some(default_supported_checks(checks))
-    } else {
-        supported_checks(checks)
-    };
+    let global_keys = flattened_check_keys(checks);
     let mut file_results = serde_json::Map::new();
     let mut has_findings = false;
     let process_source = |path: Option<&PathBuf>,
@@ -2365,10 +2339,26 @@ fn run() -> Result<ExitCode, String> {
                           content: &str,
                           codepoints: Option<&[u32]>|
      -> Result<(Option<Value>, bool), String> {
+        // Python's `log.write_lint_exception`: JSON collects the error, text formats log it.
+        let lint_exception = |data: &str, message: &str| {
+            if matches!(output_format, OutputFormat::Json) {
+                return Some(
+                    serde_json::json!({"error":{"code":-31999,"data":data,"message":message}}),
+                );
+            }
+            let label = if matches!(output_format, OutputFormat::Compact) {
+                compact_source
+            } else {
+                full_source
+            };
+            eprintln!("Error encountered while linting {label}: {message}");
+            None
+        };
         if max_errors_is_invalid {
             return Ok((
-                Some(
-                    serde_json::json!({"error":{"code":-31999,"data":"ValueError","message":"Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize."}}),
+                lint_exception(
+                    "ValueError",
+                    "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
                 ),
                 false,
             ));
@@ -2387,42 +2377,10 @@ fn run() -> Result<ExitCode, String> {
         {
             per_file_override = Some(override_checks);
         }
-        let override_selected = per_file_override.map(supported_checks);
-        let selected_checks = match (global_selected.clone(), override_selected) {
-            (Some(global), Some(Some(overlay))) => {
-                let mut all = global;
-                all.extend(overlay);
-                all.sort_unstable();
-                all.dedup();
-                let mut flattened = Vec::new();
-                flatten_checks(checks, "", false, &mut flattened);
-                if let Some(overlay) = per_file_override {
-                    flatten_checks(overlay, "", true, &mut flattened);
-                }
-                Some(
-                    all.into_iter()
-                        .filter(|check| {
-                            let path = selected_check_path(*check);
-                            flattened
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, (candidate, _, _))| {
-                                    path == candidate || path.starts_with(&format!("{candidate}."))
-                                })
-                                .max_by_key(|(index, (candidate, _, per_file))| {
-                                    (candidate.matches('.').count(), *per_file, *index)
-                                })
-                                .is_some_and(|(_, (_, enabled, _))| *enabled)
-                        })
-                        .collect(),
-                )
-            }
-            (Some(global), None) => Some(global),
-            (None, _) | (_, Some(None)) => None,
+        let selected_checks = match per_file_override {
+            Some(overrides) => enabled_checks(&merged_check_keys(&global_keys, overrides)),
+            None => enabled_checks(&global_keys),
         };
-        let selected_checks = selected_checks.ok_or_else(|| {
-            "this capability supports disabled checks, annotations.misc, archaism, cliches.hell, cliches.misc.garner, cliches.misc.write_good, cliches.misc.gnu_diction, malapropisms, misc.apologizing, misc.phrasal_adjectives.examples, misc.preferred_forms, misc.but, misc.whence, misc.waxed, misc.illogic, misc.illogic.coin, misc.illogic.collusion, misc.tense_present, mixed_metaphors.bottleneck, mixed_metaphors.misc, misc.suddenly, misc.debased, misc.currency, misc.inferior_superior, misc.false_plurals.kudos, psychology.mental_telepathy, psychology.p_equals_zero, psychology.lie_detector, misc.back_formations, misc.many_a, misc.metadiscourse, misc.narcissism, misc.not_guilty, misc.pretension, misc.latin, misc.capitalization.seasons, misc.capitalization.terms, misc.capitalization.days, misc.capitalization.months, misc.institution_name, misc.professions, misc.greylist, misc.composition, misc.scare_quotes, mondegreens, needless_variants, nonwords, oxymorons, redundancy.misc.wallace, redundancy.misc.garner, redundancy.misc.nordquist, redundancy.misc.after_the_deadline, redundancy.ras_syndrome, restricted.elementary, restricted.top1000, industrial_language.bureaucratese, industrial_language.chatspeak, industrial_language.commercialese, industrial_language.corporate_speak, industrial_language.jargon, industrial_language.airlinese, hedging, typography.symbols.ellipsis, typography.symbols.copyright, typography.symbols.sentence_spacing, typography.symbols.trademark, typography.symbols.multiplication, typography.symbols.curly_quotes, uncomparables, typography.punctuation.misplaced, typography.punctuation.exclamation, typography.punctuation.hyperbole, typography.punctuation.spacing, typography.diacritical_marks, dates_times.am_pm.lowercase_periods, dates_times.am_pm.spacing, dates_times.am_pm.midnight_noon, dates_times.dates.decade_apostrophes, dates_times.dates.month_of_year, spelling.able_atable, spelling.able_ible, spelling.ally_ly, spelling.ance_ence, spelling.athletes, spelling.consistency, spelling.ely_ly, spelling.em_im_en_in, spelling.er_or, spelling.in_un, spelling.misc, spelling.ve_of, skunked_terms, social_awareness.nword, social_awareness.lgbtq.offensive, social_awareness.lgbtq.terms, social_awareness.sexism, weasel_words.very, terms.animal_adjectives, terms.denizen_labels.garner, terms.denizen_labels.norris, terms.venery, or terms.eponymous_adjectives only".to_owned()
-        })?;
 
         let mut diagnostics = Vec::new();
         let mut consumed = 0usize;
@@ -2430,7 +2388,7 @@ fn run() -> Result<ExitCode, String> {
             if max_errors.is_some_and(|limit| consumed >= limit) {
                 break;
             }
-            if selected_check == SelectedCheck::MiscApologizing
+            if selected_check.is_fast_engine()
                 && let Some(codepoints) = codepoints
             {
                 let position = codepoints
@@ -2454,12 +2412,7 @@ fn run() -> Result<ExitCode, String> {
                             end
                         )
                     };
-                    return Ok((
-                        Some(
-                            serde_json::json!({"error":{"code":-31999,"data":"UnicodeEncodeError","message":message}}),
-                        ),
-                        false,
-                    ));
+                    return Ok((lint_exception("UnicodeEncodeError", &message), false));
                 }
             }
             let mut check_diagnostics = match selected_check {
@@ -2493,7 +2446,9 @@ fn run() -> Result<ExitCode, String> {
                 SelectedCheck::MiscPhrasalAdjectivesExamples => {
                     phrasal_adjectives_examples_diagnostics(content)
                 }
-                SelectedCheck::MiscPreferredForms => misc_preferred_forms_diagnostics(content),
+                SelectedCheck::MiscPreferredForms => {
+                    misc_preferred_forms_diagnostics_in_matcher_order(content)
+                }
                 SelectedCheck::MiscBut => but_diagnostics(content),
                 SelectedCheck::MiscWhence => whence_diagnostics(content),
                 SelectedCheck::MiscWaxed => misc_waxed_diagnostics(content),
@@ -2730,7 +2685,7 @@ fn run() -> Result<ExitCode, String> {
                     })?;
                     let message = format!("Symlink loop from '{}'", absolute.display());
                     if matches!(output_format, OutputFormat::Json) {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::json!({"error":{"code":-31999,"data":"RuntimeError","message":message}})
                         );
@@ -2751,48 +2706,11 @@ fn run() -> Result<ExitCode, String> {
                 .and_then(|name| name.to_str())
                 .unwrap_or("<stdin>")
                 .to_owned();
-            let content = match fs::read_to_string(path) {
-                Ok(content) => normalize_file_newlines(&content),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let message = format!("[Errno 2] No such file or directory: '{}'", full);
-                    if matches!(output_format, OutputFormat::Json) || max_errors_is_invalid {
-                        file_results.insert(
-                            source.clone(),
-                            serde_json::json!({"error":{"code":-31998,"message":message}}),
-                        );
-                    } else {
-                        let label = match output_format {
-                            OutputFormat::Full => &full,
-                            OutputFormat::Compact => &compact,
-                            OutputFormat::Json => unreachable!(),
-                        };
-                        eprintln!("Error encountered while linting {label}: {message}");
-                    }
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    let message = format!("[Errno 13] Permission denied: '{}'", full);
-                    if matches!(output_format, OutputFormat::Json) || max_errors_is_invalid {
-                        file_results.insert(
-                            source.clone(),
-                            serde_json::json!({"error":{"code":-31998,"message":message}}),
-                        );
-                    } else {
-                        let label = match output_format {
-                            OutputFormat::Full => &full,
-                            OutputFormat::Compact => &compact,
-                            OutputFormat::Json => unreachable!(),
-                        };
-                        eprintln!("Error encountered while linting {label}: {message}");
-                    }
-                    continue;
-                }
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                    let bytes = fs::read(path)
-                        .map_err(|error| format!("Could not read '{}': {error}", path.display()))?;
-                    let utf8_error =
-                        std::str::from_utf8(&bytes).expect_err("invalid UTF-8 was just detected");
-                    let message = python_utf8_decode_error_message(&bytes, utf8_error);
+            let content = match fs::read(path).map(String::from_utf8) {
+                Ok(Ok(content)) => normalize_file_newlines(&content),
+                Ok(Err(error)) => {
+                    let message =
+                        python_utf8_decode_error_message(error.as_bytes(), error.utf8_error());
                     match output_format {
                         OutputFormat::Full => {
                             eprintln!("Error encountered while linting {full}: {message}");
@@ -2809,6 +2727,40 @@ fn run() -> Result<ExitCode, String> {
                     }
                     continue;
                 }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let message = format!("[Errno 2] No such file or directory: '{}'", full);
+                    if matches!(output_format, OutputFormat::Json) {
+                        file_results.insert(
+                            source.clone(),
+                            serde_json::json!({"error":{"code":-31998,"message":message}}),
+                        );
+                    } else {
+                        let label = match output_format {
+                            OutputFormat::Full => &full,
+                            OutputFormat::Compact => &compact,
+                            OutputFormat::Json => unreachable!(),
+                        };
+                        eprintln!("Error encountered while linting {label}: {message}");
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    let message = format!("[Errno 13] Permission denied: '{}'", full);
+                    if matches!(output_format, OutputFormat::Json) {
+                        file_results.insert(
+                            source.clone(),
+                            serde_json::json!({"error":{"code":-31998,"message":message}}),
+                        );
+                    } else {
+                        let label = match output_format {
+                            OutputFormat::Full => &full,
+                            OutputFormat::Compact => &compact,
+                            OutputFormat::Json => unreachable!(),
+                        };
+                        eprintln!("Error encountered while linting {label}: {message}");
+                    }
+                    continue;
+                }
                 Err(error) => return Err(format!("Could not read '{}': {error}", path.display())),
             };
             let (result, findings) =
@@ -2819,8 +2771,8 @@ fn run() -> Result<ExitCode, String> {
             has_findings |= findings;
         }
     }
-    if matches!(output_format, OutputFormat::Json) || max_errors_is_invalid {
-        println!("{}", serde_json::json!({"result": file_results}));
+    if matches!(output_format, OutputFormat::Json) {
+        outln!("{}", serde_json::json!({"result": file_results}));
     }
     Ok(if has_findings {
         ExitCode::from(1)
@@ -2941,6 +2893,22 @@ enum SelectedCheck {
 }
 
 impl SelectedCheck {
+    /// Upstream runs every check on RE2 (`Fast`), which rejects surrogateescaped input,
+    /// except these `Fancy` modules.
+    fn is_fast_engine(self) -> bool {
+        !matches!(
+            self,
+            Self::LexicalIllusions
+                | Self::Uncomparables
+                | Self::WeaselWordsVery
+                | Self::MiscPreferredForms
+                | Self::DatesTimesDatesDecadeApostrophes
+                | Self::DatesTimesDatesDashAndFrom
+                | Self::DatesTimesDatesMonthYearComma
+                | Self::DatesTimesDatesMonthOfYear
+        )
+    }
+
     fn all_implemented() -> Vec<Self> {
         use SelectedCheck::*;
         vec![
@@ -3054,201 +3022,6 @@ impl SelectedCheck {
     }
 }
 
-fn supported_checks(checks: &Value) -> Option<Vec<SelectedCheck>> {
-    fn check_for_path(path: &[String]) -> Option<SelectedCheck> {
-        let path: Vec<&str> = path.iter().flat_map(|segment| segment.split('.')).collect();
-        match path.as_slice() {
-            ["annotations", "misc"] => Some(SelectedCheck::AnnotationsMisc),
-            ["archaism"] => Some(SelectedCheck::Archaism),
-            ["cliches", "hell"] => Some(SelectedCheck::ClichesHell),
-            ["cliches", "misc", "garner"] => Some(SelectedCheck::ClichesMiscGarner),
-            ["cliches", "misc", "gnu_diction"] => Some(SelectedCheck::ClichesMiscGnuDiction),
-            ["cliches", "misc", "write_good"] => Some(SelectedCheck::ClichesMiscWriteGood),
-            ["malapropisms"] => Some(SelectedCheck::Malapropisms),
-            ["skunked_terms"] => Some(SelectedCheck::SkunkedTerms),
-            ["social_awareness", "nword"] => Some(SelectedCheck::SocialAwarenessNword),
-            ["social_awareness", "lgbtq", "offensive"] => {
-                Some(SelectedCheck::SocialAwarenessLgbtqOffensive)
-            }
-            ["social_awareness", "lgbtq", "terms"] => {
-                Some(SelectedCheck::SocialAwarenessLgbtqTerms)
-            }
-            ["social_awareness", "sexism"] => Some(SelectedCheck::SocialAwarenessSexism),
-            ["misc", "apologizing"] => Some(SelectedCheck::MiscApologizing),
-            ["misc", "phrasal_adjectives", "ly"] => Some(SelectedCheck::MiscPhrasalAdjectivesLy),
-            ["misc", "phrasal_adjectives", "examples"] => {
-                Some(SelectedCheck::MiscPhrasalAdjectivesExamples)
-            }
-            ["misc", "preferred_forms"] => Some(SelectedCheck::MiscPreferredForms),
-            ["misc", "but"] => Some(SelectedCheck::MiscBut),
-            ["misc", "whence"] => Some(SelectedCheck::MiscWhence),
-            ["misc", "waxed"] => Some(SelectedCheck::MiscWaxed),
-            ["misc", "illogic"] => Some(SelectedCheck::MiscIllogic),
-            ["lexical_illusions"] => Some(SelectedCheck::LexicalIllusions),
-            ["misc", "tense_present"] => Some(SelectedCheck::MiscTensePresent),
-            ["mixed_metaphors", "bottleneck"] => Some(SelectedCheck::MixedMetaphorsBottleneck),
-            ["mixed_metaphors", "misc"] => Some(SelectedCheck::MixedMetaphorsMisc),
-            ["redundancy", "ras_syndrome"] => Some(SelectedCheck::RedundancyRasSyndrome),
-            ["restricted", "elementary"] => Some(SelectedCheck::RestrictedElementary),
-            ["restricted", "top1000"] => Some(SelectedCheck::RestrictedTop1000),
-            ["misc", "suddenly"] => Some(SelectedCheck::MiscSuddenly),
-            ["misc", "debased"] => Some(SelectedCheck::MiscDebased),
-            ["misc", "currency"] => Some(SelectedCheck::MiscCurrency),
-            ["misc", "inferior_superior"] => Some(SelectedCheck::MiscInferiorSuperior),
-            ["dates_times", "am_pm", "lowercase_periods"] => {
-                Some(SelectedCheck::DatesTimesAmPmLowercasePeriods)
-            }
-            ["dates_times", "am_pm", "spacing"] => Some(SelectedCheck::DatesTimesAmPmSpacing),
-            ["dates_times", "am_pm", "midnight_noon"] => {
-                Some(SelectedCheck::DatesTimesAmPmMidnightNoon)
-            }
-            ["dates_times", "dates", "decade_apostrophes"] => {
-                Some(SelectedCheck::DatesTimesDatesDecadeApostrophes)
-            }
-            ["dates_times", "dates", "dash_and_from"] => {
-                Some(SelectedCheck::DatesTimesDatesDashAndFrom)
-            }
-            ["dates_times", "dates", "month_year_comma"] => {
-                Some(SelectedCheck::DatesTimesDatesMonthYearComma)
-            }
-            ["dates_times", "dates", "month_of_year"] => {
-                Some(SelectedCheck::DatesTimesDatesMonthOfYear)
-            }
-            ["misc", "scare_quotes"] => Some(SelectedCheck::MiscScareQuotes),
-            ["typography", "punctuation", "misplaced"] => {
-                Some(SelectedCheck::TypographyPunctuationMisplaced)
-            }
-            ["typography", "punctuation", "exclamation"] => {
-                Some(SelectedCheck::TypographyPunctuationExclamation)
-            }
-            ["typography", "punctuation", "hyperbole"] => {
-                Some(SelectedCheck::TypographyPunctuationHyperbole)
-            }
-            ["typography", "punctuation", "spacing"] => {
-                Some(SelectedCheck::TypographyPunctuationSpacing)
-            }
-            ["typography", "diacritical_marks"] => Some(SelectedCheck::TypographyDiacriticalMarks),
-            ["misc", "false_plurals", "kudos"] => Some(SelectedCheck::MiscFalsePluralsKudos),
-            ["misc", "false_plurals", "misc"] => Some(SelectedCheck::MiscFalsePluralsMisc),
-            ["psychology", "mental_telepathy"] => Some(SelectedCheck::PsychologyMentalTelepathy),
-            ["psychology", "p_equals_zero"] => Some(SelectedCheck::PsychologyPEqualsZero),
-            ["psychology", "lie_detector"] => Some(SelectedCheck::PsychologyLieDetector),
-            ["redundancy", "misc", "wallace"] => Some(SelectedCheck::RedundancyMiscWallace),
-            ["redundancy", "misc", "garner"] => Some(SelectedCheck::RedundancyMiscGarner),
-            ["redundancy", "misc", "nordquist"] => Some(SelectedCheck::RedundancyMiscNordquist),
-            ["redundancy", "misc", "after_the_deadline"] => {
-                Some(SelectedCheck::RedundancyMiscAfterTheDeadline)
-            }
-            ["misc", "illogic", "coin"] => Some(SelectedCheck::MiscIllogicCoin),
-            ["misc", "illogic", "collusion"] => Some(SelectedCheck::MiscIllogicCollusion),
-            ["misc", "back_formations"] => Some(SelectedCheck::MiscBackFormations),
-            ["misc", "greylist"] => Some(SelectedCheck::MiscGreylist),
-            ["industrial_language", "bureaucratese"] => {
-                Some(SelectedCheck::IndustrialLanguageBureaucratese)
-            }
-            ["industrial_language", "chatspeak"] => {
-                Some(SelectedCheck::IndustrialLanguageChatspeak)
-            }
-            ["industrial_language", "corporate_speak"] => {
-                Some(SelectedCheck::IndustrialLanguageCorporateSpeak)
-            }
-            ["industrial_language", "commercialese"] => {
-                Some(SelectedCheck::IndustrialLanguageCommercialese)
-            }
-            ["hedging"] => Some(SelectedCheck::Hedging),
-            ["industrial_language", "jargon"] => Some(SelectedCheck::IndustrialLanguageJargon),
-            ["industrial_language", "airlinese"] => {
-                Some(SelectedCheck::IndustrialLanguageAirlinese)
-            }
-            ["misc", "many_a"] => Some(SelectedCheck::MiscManyA),
-            ["misc", "metadiscourse"] => Some(SelectedCheck::MiscMetadiscourse),
-            ["misc", "narcissism"] => Some(SelectedCheck::MiscNarcissism),
-            ["misc", "not_guilty"] => Some(SelectedCheck::MiscNotGuilty),
-            ["misc", "pretension"] => Some(SelectedCheck::MiscPretension),
-            ["misc", "latin"] => Some(SelectedCheck::MiscLatin),
-            ["misc", "capitalization", "seasons"] => Some(SelectedCheck::MiscCapitalizationSeasons),
-            ["misc", "capitalization", "terms"] => Some(SelectedCheck::MiscCapitalizationTerms),
-            ["misc", "capitalization", "days"] => Some(SelectedCheck::MiscCapitalizationDays),
-            ["misc", "capitalization", "months"] => Some(SelectedCheck::MiscCapitalizationMonths),
-            ["misc", "institution_name"] => Some(SelectedCheck::MiscInstitutionName),
-            ["misc", "professions"] => Some(SelectedCheck::MiscProfessions),
-            ["spelling", "ally_ly"] => Some(SelectedCheck::SpellingAllyLy),
-            ["spelling", "able_atable"] => Some(SelectedCheck::SpellingAbleAtable),
-            ["spelling", "able_ible"] => Some(SelectedCheck::SpellingAbleIble),
-            ["spelling", "ance_ence"] => Some(SelectedCheck::SpellingAnceEnce),
-            ["spelling", "ely_ly"] => Some(SelectedCheck::SpellingElyLy),
-            ["spelling", "er_or"] => Some(SelectedCheck::SpellingErOr),
-            ["spelling", "em_im_en_in"] => Some(SelectedCheck::SpellingEmImEnIn),
-            ["spelling", "athletes"] => Some(SelectedCheck::SpellingAthletes),
-            ["spelling", "consistency"] => Some(SelectedCheck::SpellingConsistency),
-            ["spelling", "in_un"] => Some(SelectedCheck::SpellingInUn),
-            ["spelling", "misc"] => Some(SelectedCheck::SpellingMisc),
-            ["spelling", "ve_of"] => Some(SelectedCheck::SpellingVeOf),
-            ["mondegreens"] => Some(SelectedCheck::Mondegreens),
-            ["needless_variants"] => Some(SelectedCheck::NeedlessVariants),
-            ["oxymorons"] => Some(SelectedCheck::Oxymorons),
-            ["misc", "composition"] => Some(SelectedCheck::MiscComposition),
-            ["nonwords"] => Some(SelectedCheck::Nonwords),
-            ["terms", "eponymous_adjectives"] => Some(SelectedCheck::TermsEponymousAdjectives),
-            ["terms", "venery"] => Some(SelectedCheck::TermsVenery),
-            ["terms", "animal_adjectives"] => Some(SelectedCheck::TermsAnimalAdjectives),
-            ["terms", "denizen_labels", "garner"] => Some(SelectedCheck::TermsDenizenLabelsGarner),
-            ["terms", "denizen_labels", "norris"] => Some(SelectedCheck::TermsDenizenLabelsNorris),
-            ["typography", "symbols", "ellipsis"] => Some(SelectedCheck::TypographySymbolsEllipsis),
-            ["typography", "symbols", "copyright"] => {
-                Some(SelectedCheck::TypographySymbolsCopyright)
-            }
-            ["typography", "symbols", "sentence_spacing"] => {
-                Some(SelectedCheck::TypographySymbolsSentenceSpacing)
-            }
-            ["typography", "symbols", "trademark"] => {
-                Some(SelectedCheck::TypographySymbolsTrademark)
-            }
-            ["typography", "symbols", "multiplication"] => {
-                Some(SelectedCheck::TypographySymbolsMultiplication)
-            }
-            ["typography", "symbols", "curly_quotes"] => {
-                Some(SelectedCheck::TypographySymbolsCurlyQuotes)
-            }
-            ["uncomparables"] => Some(SelectedCheck::Uncomparables),
-            ["weasel_words", "very"] => Some(SelectedCheck::WeaselWordsVery),
-            _ => None,
-        }
-    }
-
-    if !checks.is_object() {
-        return None;
-    }
-    let mut pending = vec![(checks, Vec::<String>::new())];
-    let mut selected = Vec::new();
-    while let Some((value, path)) = pending.pop() {
-        if let Some(check) = check_for_path(&path) {
-            match value {
-                Value::Bool(false) => continue,
-                Value::Bool(true) => {
-                    selected.push(check);
-                    continue;
-                }
-                Value::Object(_) if path.as_slice() == ["misc", "illogic"] => {}
-                _ => return None,
-            }
-        }
-        match value {
-            Value::Object(entries) => {
-                for (key, child) in entries.iter().rev() {
-                    let mut child_path = path.clone();
-                    child_path.push(key.clone());
-                    pending.push((child, child_path));
-                }
-            }
-            Value::Bool(false) => {}
-            _ => return None,
-        }
-    }
-    selected.sort_unstable();
-    Some(selected)
-}
-
 fn main() -> ExitCode {
     install_signal_handlers();
     match run() {
@@ -3276,16 +3049,12 @@ fn write_lint_line(
         } else {
             path.as_os_str()
         };
-        let mut stdout = io::stdout().lock();
-        stdout
-            .write_all(label.as_bytes())
-            .and_then(|()| stdout.write_all(suffix.as_bytes()))
-            .map_err(|error| format!("Could not write lint output: {error}"))?;
+        write_stdout(&[label.as_bytes(), suffix.as_bytes()].concat());
     } else {
-        print!("{fallback_label}{suffix}");
+        out!("{fallback_label}{suffix}");
     }
     #[cfg(not(unix))]
-    print!("{fallback_label}{suffix}");
+    out!("{fallback_label}{suffix}");
     Ok(())
 }
 
@@ -3458,23 +3227,54 @@ fn selected_check_path(check: SelectedCheck) -> &'static str {
     }
 }
 
-fn default_supported_checks(checks: &Value) -> Vec<SelectedCheck> {
+/// Python's `_sort_by_specificity(_flatten_checks(checks))`: duplicate keys keep their
+/// first position and last value, then keys are stably sorted by depth, deepest first.
+fn flattened_check_keys(checks: &Value) -> Vec<(String, bool)> {
     let mut flattened = Vec::new();
-    flatten_checks(checks, "", false, &mut flattened);
-    SelectedCheck::all_implemented()
+    if checks.is_object() {
+        flatten_checks(checks, "", false, &mut flattened);
+    }
+    let mut keys: Vec<(String, bool)> = Vec::new();
+    for (key, enabled, _) in flattened {
+        match keys.iter_mut().find(|(existing, _)| *existing == key) {
+            Some(entry) => entry.1 = enabled,
+            None => keys.push((key, enabled)),
+        }
+    }
+    keys.sort_by_key(|(key, _)| std::cmp::Reverse(key.matches('.').count()));
+    keys
+}
+
+/// Python's `global | override` over flattened keys: shared keys keep their global
+/// position and take the override value; new keys are appended in override order.
+fn merged_check_keys(global: &[(String, bool)], overrides: &Value) -> Vec<(String, bool)> {
+    let mut merged = global.to_vec();
+    for (key, enabled) in flattened_check_keys(overrides) {
+        match merged.iter_mut().find(|(existing, _)| *existing == key) {
+            Some(entry) => entry.1 = enabled,
+            None => merged.push((key, enabled)),
+        }
+    }
+    merged
+}
+
+/// Python's `registry.get_all_enabled`: the first key that is a prefix of a check's path
+/// decides it; unknown keys match nothing.
+fn enabled_checks(keys: &[(String, bool)]) -> Vec<SelectedCheck> {
+    let mut selected: Vec<_> = SelectedCheck::all_implemented()
         .into_iter()
         .filter(|check| {
             let path = selected_check_path(*check);
-            flattened
-                .iter()
-                .enumerate()
-                .filter(|(_, (candidate, _, _))| {
-                    path == candidate || path.starts_with(&format!("{candidate}."))
+            keys.iter()
+                .find(|(prefix, _)| {
+                    path.strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
                 })
-                .max_by_key(|(index, (candidate, _, _))| (candidate.matches('.').count(), *index))
-                .is_some_and(|(_, (_, enabled, _))| *enabled)
+                .is_some_and(|(_, enabled)| *enabled)
         })
-        .collect()
+        .collect();
+    selected.sort_unstable();
+    selected
 }
 
 fn path_matches_pattern(path: &std::path::Path, pattern: &str) -> bool {
@@ -3516,59 +3316,100 @@ fn path_matches_pattern(path: &std::path::Path, pattern: &str) -> bool {
 }
 
 fn wildcard_match(text: &str, pattern: &str) -> bool {
-    fn matches(text: &[char], pattern: &[char]) -> bool {
-        match pattern.first() {
-            None => text.is_empty(),
-            Some('*') => (0..=text.len()).any(|offset| {
-                (offset == text.len() || text[offset] != '/')
-                    && matches(&text[offset..], &pattern[1..])
-            }),
-            Some('?') => !text.is_empty() && text[0] != '/' && matches(&text[1..], &pattern[1..]),
-            Some('[') => {
-                let mut end_start = 1;
+    enum Token {
+        Star,
+        Any,
+        Class(Vec<char>, bool),
+        Literal(char),
+    }
+
+    fn class_contains(class: &[char], ch: char) -> bool {
+        let mut index = 0;
+        while index < class.len() {
+            if index + 2 < class.len() && class[index + 1] == '-' {
+                if class[index] <= ch && ch <= class[index + 2] {
+                    return true;
+                }
+                index += 3;
+            } else {
+                if class[index] == ch {
+                    return true;
+                }
+                index += 1;
+            }
+        }
+        false
+    }
+
+    let pattern = pattern.chars().collect::<Vec<_>>();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < pattern.len() {
+        match pattern[index] {
+            '*' => tokens.push(Token::Star),
+            '?' => tokens.push(Token::Any),
+            '[' => {
+                let mut end_start = index + 1;
                 if pattern.get(end_start) == Some(&'!') {
                     end_start += 1;
                 }
                 if pattern.get(end_start) == Some(&']') {
                     end_start += 1;
                 }
-                let Some(end) = pattern[end_start..]
-                    .iter()
-                    .position(|ch| *ch == ']')
+                if let Some(end) = pattern
+                    .get(end_start..)
+                    .and_then(|rest| rest.iter().position(|ch| *ch == ']'))
                     .map(|offset| end_start + offset)
-                else {
-                    return !text.is_empty()
-                        && text[0] == '['
-                        && matches(&text[1..], &pattern[1..]);
-                };
-                if text.is_empty() || text[0] == '/' {
-                    return false;
+                {
+                    let class = &pattern[index + 1..end];
+                    let negated = class.first() == Some(&'!');
+                    let class = if negated { &class[1..] } else { class };
+                    tokens.push(Token::Class(class.to_vec(), negated));
+                    index = end;
+                } else {
+                    tokens.push(Token::Literal('['));
                 }
-                let mut class = &pattern[1..end];
-                let negated = class.first().is_some_and(|ch| *ch == '!');
-                if negated {
-                    class = &class[1..];
-                }
-                let mut contains = false;
-                let mut index = 0;
-                while index < class.len() {
-                    if index + 2 < class.len() && class[index + 1] == '-' {
-                        contains |= class[index] <= text[0] && text[0] <= class[index + 2];
-                        index += 3;
-                    } else {
-                        contains |= class[index] == text[0];
-                        index += 1;
-                    }
-                }
-                (contains != negated) && matches(&text[1..], &pattern[end + 1..])
             }
-            Some(ch) => !text.is_empty() && text[0] == *ch && matches(&text[1..], &pattern[1..]),
+            ch => tokens.push(Token::Literal(ch)),
+        }
+        index += 1;
+    }
+
+    // Iterative two-pointer glob match: on a mismatch, let the most recent `*` absorb one
+    // more character. Nothing but a literal `/` matches `/`, so `/`s align in order and a
+    // `*` that would have to cross one means no match.
+    let text = text.chars().collect::<Vec<_>>();
+    let (mut t, mut p) = (0, 0);
+    let mut backtrack: Option<(usize, usize)> = None;
+    while t < text.len() {
+        let ch = text[t];
+        let step = match tokens.get(p) {
+            Some(Token::Star) => {
+                backtrack = Some((p + 1, t));
+                p += 1;
+                continue;
+            }
+            Some(Token::Any) => ch != '/',
+            Some(Token::Class(class, negated)) => {
+                ch != '/' && class_contains(class, ch) != *negated
+            }
+            Some(Token::Literal(literal)) => ch == *literal,
+            None => false,
+        };
+        if step {
+            t += 1;
+            p += 1;
+        } else if let Some((star_p, star_t)) = backtrack
+            && text[star_t] != '/'
+        {
+            backtrack = Some((star_p, star_t + 1));
+            p = star_p;
+            t = star_t + 1;
+        } else {
+            return false;
         }
     }
-    matches(
-        &text.chars().collect::<Vec<_>>(),
-        &pattern.chars().collect::<Vec<_>>(),
-    )
+    tokens[p..].iter().all(|token| matches!(token, Token::Star))
 }
 
 fn expand_input_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -3629,8 +3470,17 @@ fn file_uri_or_missing(path: &std::path::Path) -> Result<String, io::Error> {
         std::env::current_dir()?.join(path)
     };
     let resolved = resolved_path(&absolute)?;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        resolved.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let lossy = resolved.to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = lossy.as_bytes();
     let mut uri = String::from("file://");
-    for byte in resolved.to_string_lossy().as_bytes() {
+    for byte in bytes {
         if byte.is_ascii_alphanumeric() || b"/-._~".contains(byte) {
             uri.push(char::from(*byte));
         } else {
@@ -3732,4 +3582,32 @@ fn lexical_absolute_path(path: &std::path::Path) -> Result<PathBuf, io::Error> {
         }
     }
     Ok(normalized)
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::{file_uri_or_missing, wildcard_match};
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_non_utf8_path_uri_escapes_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.txt"));
+        let uri = file_uri_or_missing(path).unwrap();
+        assert!(uri.ends_with("/bad%FF.txt"), "{uri}");
+    }
+
+    #[test]
+    fn wildcard_match_matches_python_part_semantics() {
+        assert!(wildcard_match("notes.md", "*.md"));
+        assert!(wildcard_match("parent/a/x.txt", "parent/*/x.txt"));
+        assert!(wildcard_match("b.txt", "[!a]*.txt"));
+        assert!(!wildcard_match("a.txt", "[!a]*.txt"));
+        assert!(wildcard_match("[x", "[x"));
+        assert!(!wildcard_match("a/b", "*"));
+        assert!(!wildcard_match("a/b", "?/?/?"));
+        let text = "a".repeat(5000);
+        assert!(!wildcard_match(&text, &format!("{}b", "*a".repeat(200))));
+    }
 }

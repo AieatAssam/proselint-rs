@@ -81,7 +81,7 @@ fn symlink_directory_config_uses_canonical_target_path() {
                 "data": "OSError",
                 "message": format!(
                     "[Errno Directories not permitted - found directory %s] {}",
-                    target.display()
+                    target.canonicalize().unwrap().display()
                 )
             }
         })

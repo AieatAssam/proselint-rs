@@ -1,0 +1,128 @@
+name: "CI: Rust"
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "rust/**"
+      - ".github/workflows/ci-rust.yml"
+  pull_request:
+    paths:
+      - "rust/**"
+      - ".github/workflows/ci-rust.yml"
+      - ".github/workflows/cd-publish.yml"
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      accepted_cases:
+        description: "Live cases that passed the compatibility gate"
+        value: ${{ jobs.parity.outputs.accepted_cases }}
+      excluded_cases:
+        description: "Manifest cases outside the accepted scope"
+        value: ${{ jobs.parity.outputs.excluded_cases }}
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.99.1"
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel] # macOS runner matches the release builds
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      - name: Allow the unprivileged user namespaces some tests run in
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Check formatting
+        run: cargo "+$RUST_VERSION" fmt --manifest-path rust/Cargo.toml --check
+      - name: Lint
+        run: cargo "+$RUST_VERSION" clippy --locked --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+      - name: Test
+        run: cargo "+$RUST_VERSION" test --release --locked --no-fail-fast --manifest-path rust/Cargo.toml
+
+  parity:
+    name: Compatibility gate (Python Proselint 0.16.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      accepted_cases: ${{ steps.verify.outputs.accepted_cases }}
+      excluded_cases: ${{ steps.verify.outputs.excluded_cases }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the oracle is built from a pinned upstream revision
+      - name: Install pinned Rust toolchain where the gate looks for it
+        run: |
+          RUSTUP_HOME="$PWD/rust/.cache/rustup-home" \
+            rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      - name: Allow the unprivileged user namespace one case runs in
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Provision the pinned Python reference
+        run: python3 rust/harness/setup_oracle.py
+      - name: Check the reference against the committed lock
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          old = json.loads(subprocess.check_output(["git", "show", "HEAD:rust/oracle.lock.json"]))
+          new = json.load(open("rust/oracle.lock.json", encoding="utf-8"))
+          keys = ("revision", "source_tree_sha256", "uv_lock_sha256", "python_version", "package_version", "dependencies")
+          changed = [key for key in keys if old[key] != new[key]]
+          if changed:
+              raise SystemExit(f"reference differs from the committed lock: {changed}")
+          PY
+      - name: Run the cumulative gate
+        run: python3 rust/harness/gate.py --live --profile release --report "$RUNNER_TEMP/gate.json"
+      - name: Summarize and verify the result
+        id: verify
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "gate.json"
+          if not path.is_file():
+              raise SystemExit("the gate wrote no report")
+          report = json.loads(path.read_text(encoding="utf-8"))
+          status = json.loads(Path("rust/status.json").read_text(encoding="utf-8"))
+          accepted = {
+              item["id"] for item in status["production_capabilities"]
+              if item.get("status") in {"independently_verified", "recorded"}
+          }
+          import sys
+          sys.path.insert(0, "rust/harness")
+          from compare import load_manifest
+          cases = load_manifest()["cases"]
+          expected = sum(case["capability_id"] in accepted for case in cases)
+          passed = report["counts"]["PASS"]
+          lines = [f"Gate: {report['status']}, {passed}/{expected} accepted cases across {len(accepted)} capabilities"]
+          lines += [f"- {c.get('id') or c.get('case_id')}: {c['status']}" for c in report["cases"] if c["status"] != "PASS"]
+          lines += [f"- {error}" for error in report["errors"]]
+          print("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines) + "\n")
+          if report["status"] != "PASS" or passed != expected:
+              raise SystemExit("compatibility gate did not pass")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"accepted_cases={passed}\nexcluded_cases={len(cases) - expected}\n")
+          PY
+      - name: Keep the report and any failure logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: compatibility-gate
+          path: |
+            ${{ runner.temp }}/gate.json
+            rust/artifacts/*-build-*.bin
+          if-no-files-found: warn
+          retention-days: 14

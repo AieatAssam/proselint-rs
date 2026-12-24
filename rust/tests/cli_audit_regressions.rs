@@ -1,10 +1,11 @@
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+mod common;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -33,7 +34,7 @@ impl Workspace {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run native CLI");
-        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        common::write_stdin(&mut child, stdin);
         child.wait_with_output().expect("wait for native CLI")
     }
 

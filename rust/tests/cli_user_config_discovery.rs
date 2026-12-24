@@ -1,11 +1,12 @@
 use serde_json::Value;
 use std::fs;
-use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod common;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -72,12 +73,7 @@ impl Workspace {
             .stderr(Stdio::piped())
             .spawn()
             .expect("run native CLI");
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"Our policy states: More research is needed.")
-            .unwrap();
+        common::write_stdin(&mut child, b"Our policy states: More research is needed.");
         child.wait_with_output().expect("wait for native CLI")
     }
 }

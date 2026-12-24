@@ -1,9 +1,10 @@
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod common;
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
@@ -169,12 +170,7 @@ fn run_stdin(workspace: &std::path::Path, input: &str) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("run CLI");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    common::write_stdin(&mut child, input.as_bytes());
     child.wait_with_output().expect("wait for CLI")
 }
 

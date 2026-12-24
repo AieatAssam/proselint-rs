@@ -36,11 +36,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15-intel] # macOS runner matches the release builds
     steps:
       - uses: actions/checkout@v7
       - name: Install pinned Rust toolchain
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy,rustfmt
+      - name: Allow the unprivileged user namespaces some tests run in
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Check formatting
         run: cargo "+$RUST_VERSION" fmt --manifest-path rust/Cargo.toml --check
       - name: Lint

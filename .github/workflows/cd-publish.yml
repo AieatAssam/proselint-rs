@@ -44,6 +44,11 @@ jobs:
               output.write(f"cargo_version={cargo_version}\n")
           PY
 
+  verify:
+    name: Verify
+    needs: validate
+    uses: ./.github/workflows/ci-rust.yml
+
   rust-build:
     name: Build Release (${{ matrix.target }})
     needs: validate
@@ -150,7 +155,7 @@ jobs:
   publish:
     name: Tag and Publish Release
     runs-on: ubuntu-24.04
-    needs: [validate, rust-build]
+    needs: [validate, verify, rust-build]
     permissions:
       contents: write
     steps:
@@ -212,9 +217,11 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           generate_release_notes: true
           body: >-
-            Preview release tracking Python Proselint 0.16.0. The current live
-            compatibility suite passes 1,464 accepted cases; 11 reference cases
-            remain excluded. Compatibility is partial, not a full replacement.
+            Preview release tracking Python Proselint 0.16.0. The live
+            compatibility gate for this release passes
+            ${{ needs.verify.outputs.accepted_cases }} accepted cases;
+            ${{ needs.verify.outputs.excluded_cases }} reference cases remain
+            excluded. Compatibility is partial, not a full replacement.
             See the compatibility notes for known CLI differences:
             https://github.com/AieatAssam/proselint-rs/blob/main/rust/docs/COMPATIBILITY.md
           files: dist/*
